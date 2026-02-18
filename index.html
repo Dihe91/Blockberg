@@ -1,0 +1,333 @@
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { Plus, Trash2, ArrowUp, ArrowDown, RefreshCw, X, Search, Sparkles, Terminal, Activity, Maximize, Minimize, AlertCircle } from 'lucide-react';
+
+// --- Configuration & Constants ---
+const API_BASE = 'https://api.coingecko.com/api/v3';
+const TERMINAL_COLOR = '#ff9f00'; 
+const BG_COLOR = '#000000';
+const FONT_SIZE = '19px';
+const apiKey = ""; 
+
+const INITIAL_WATCHLIST = ['bitcoin', 'ethereum', 'solana', 'ripple', 'cardano'];
+
+// Configuration des INTERVALLES (Résolution)
+const CHART_RESOLUTIONS = [
+  { label: '5m', apiDays: '1', interval: '5min' },
+  { label: '30m', apiDays: '1', interval: '30min' },
+  { label: '1h', apiDays: '90', interval: 'hourly' },
+  { label: '4h', apiDays: '90', interval: 'hourly' },
+  { label: '1D', apiDays: 'max', interval: 'daily' },
+  { label: '1W', apiDays: 'max', interval: 'daily' },
+  { label: '1M', apiDays: 'max', interval: 'daily' },
+];
+
+export default function App() {
+  // --- State ---
+  const [watchlist, setWatchlist] = useState(() => {
+    const saved = localStorage.getItem('blockberg_watchlist');
+    return saved ? JSON.parse(saved) : INITIAL_WATCHLIST;
+  });
+  const [marketData, setMarketData] = useState({});
+  const [isLoading, setIsLoading] = useState(false);
+  const [isEditing, setIsEditing] = useState(false);
+  const [isAddModalOpen, setIsAddModalOpen] = useState(false);
+  
+  // Gemini / Intel State
+  const [isIntelOpen, setIsIntelOpen] = useState(false);
+  const [intelReport, setIntelReport] = useState('');
+  const [isGeneratingIntel, setIsGeneratingIntel] = useState(false);
+
+  // Chart State
+  const [selectedCoin, setSelectedCoin] = useState(null); 
+  const [chartData, setChartData] = useState([]);
+  const [isChartLoading, setIsChartLoading] = useState(false);
+  const [selectedResolution, setSelectedResolution] = useState(CHART_RESOLUTIONS[4]); // Default 1D (Full History)
+  const [isDemoMode, setIsDemoMode] = useState(false);
+  const [visiblePerf, setVisiblePerf] = useState(null);
+
+  const [tvScriptLoaded, setTvScriptLoaded] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchResults, setSearchResults] = useState([]);
+  const [connectionStatus, setConnectionStatus] = useState('checking');
+
+  // --- Effects ---
+
+  useEffect(() => {
+    if (window.LightweightCharts) { setTvScriptLoaded(true); return; }
+    const script = document.createElement('script');
+    script.id = 'tv-script';
+    script.src = 'https://unpkg.com/lightweight-charts@4.1.1/dist/lightweight-charts.standalone.production.js';
+    script.async = true;
+    script.onload = () => setTvScriptLoaded(true);
+    document.body.appendChild(script);
+  }, []);
+
+  useEffect(() => {
+    localStorage.setItem('blockberg_watchlist', JSON.stringify(watchlist));
+  }, [watchlist]);
+
+  const fetchMarketData = useCallback(async () => {
+    if (watchlist.length === 0) return;
+    setIsLoading(true);
+    try {
+      const ids = watchlist.join(',');
+      const response = await fetch(`${API_BASE}/coins/markets?vs_currency=usd&ids=${ids}&order=market_cap_desc&sparkline=false&price_change_percentage=24h`);
+      if (!response.ok) throw new Error('Limit');
+      const data = await response.json();
+      const dataMap = {};
+      data.forEach(coin => { dataMap[coin.id] = coin; });
+      setMarketData(dataMap);
+      setConnectionStatus('ok');
+    } catch (error) {
+      setConnectionStatus('error');
+    } finally {
+      setIsLoading(false);
+    }
+  }, [watchlist]);
+
+  useEffect(() => {
+    fetchMarketData();
+    const interval = setInterval(fetchMarketData, 60000); 
+    return () => clearInterval(interval);
+  }, [fetchMarketData]);
+
+  // Fetch Chart Data
+  useEffect(() => {
+    if (!selectedCoin) { setChartData([]); return; }
+
+    const fetchChart = async () => {
+      setIsChartLoading(true);
+      setIsDemoMode(false);
+      try {
+        const response = await fetch(`${API_BASE}/coins/${selectedCoin}/market_chart?vs_currency=usd&days=${selectedResolution.apiDays}`);
+        if (!response.ok) throw new Error('Limit');
+        const data = await response.json();
+        let prices = data.prices || [];
+
+        // Appendre le prix live pour la continuité visuelle
+        const livePrice = marketData[selectedCoin]?.current_price;
+        if (livePrice && prices.length > 0) {
+            const lastTime = prices[prices.length - 1][0];
+            if (Date.now() - lastTime > 60000) prices.push([Date.now(), livePrice]);
+            else prices[prices.length-1][1] = livePrice;
+        }
+        setChartData(prices);
+      } catch (error) {
+        setIsDemoMode(true);
+        // Simulation stable
+        const base = marketData[selectedCoin]?.current_price || 50000;
+        const mock = [];
+        const now = Date.now();
+        const steps = 300;
+        let p = base;
+        const interval = selectedResolution.apiDays === 'max' ? 24*3600*1000 : (parseInt(selectedResolution.apiDays)*24*3600*1000)/steps;
+        for (let i = steps; i >= 0; i--) {
+            p += (Math.random() - 0.5) * (base * 0.01); // 1% vol per step
+            mock.push([now - (i * interval), Math.max(0.1, p)]);
+        }
+        mock[mock.length-1][1] = base;
+        setChartData(mock);
+      } finally {
+        setIsChartLoading(false);
+      }
+    };
+    fetchChart();
+  }, [selectedCoin, selectedResolution, marketData]);
+
+  // UI Handlers
+  const addToWatchlist = (id) => { if (!watchlist.includes(id)) setWatchlist(prev => [...prev, id]); setIsAddModalOpen(false); };
+  const removeFromWatchlist = (id) => setWatchlist(prev => prev.filter(i => i !== id));
+  
+  // TradingView Chart Wrapper
+  const TradingViewChart = ({ data, color, isLoaded, onVisiblePerfChange }) => {
+    const containerRef = useRef();
+    const chartRef = useRef();
+    const seriesRef = useRef();
+    const rawDataRef = useRef([]);
+
+    useEffect(() => {
+      if (!isLoaded || !containerRef.current || !window.LightweightCharts) return;
+      const chart = window.LightweightCharts.createChart(containerRef.current, {
+        layout: { background: { color: '#000' }, textColor: '#888' },
+        grid: { vertLines: { color: '#111' }, horzLines: { color: '#111' } },
+        width: containerRef.current.clientWidth,
+        height: containerRef.current.clientHeight,
+        timeScale: { borderColor: '#333', timeVisible: true, fixLeftEdge: true },
+        rightPriceScale: { borderColor: '#333' },
+        crosshair: { mode: 1, vertLine: { color: TERMINAL_COLOR, labelBackgroundColor: TERMINAL_COLOR }, horzLine: { color: TERMINAL_COLOR, labelBackgroundColor: TERMINAL_COLOR } }
+      });
+      const series = chart.addAreaSeries({ lineColor: color, topColor: `${color}33`, bottomColor: 'transparent', lineWidth: 2 });
+      chartRef.current = chart;
+      seriesRef.current = series;
+
+      const calcPerf = () => {
+          const range = chart.timeScale().getVisibleLogicalRange();
+          if (!range || rawDataRef.current.length < 2) return;
+          const startIdx = Math.max(0, Math.ceil(range.from));
+          const endIdx = Math.min(rawDataRef.current.length - 1, Math.floor(range.to));
+          if (startIdx < endIdx) {
+              const start = rawDataRef.current[startIdx].value;
+              const end = rawDataRef.current[endIdx].value;
+              onVisiblePerfChange(((end - start) / start) * 100);
+          }
+      };
+      chart.timeScale().subscribeVisibleTimeRangeChange(calcPerf);
+      window.addEventListener('resize', () => chart.applyOptions({ width: containerRef.current.clientWidth }));
+      return () => chart.remove();
+    }, [isLoaded]);
+
+    useEffect(() => {
+      if (seriesRef.current && data.length > 0) {
+        const formatted = data.map(d => ({ time: Math.floor(d[0]/1000), value: d[1] }))
+          .sort((a,b) => a.time - b.time)
+          .filter((v, i, a) => i === 0 || v.time > a[i-1].time);
+        rawDataRef.current = formatted;
+        seriesRef.current.setData(formatted);
+        chartRef.current.timeScale().fitContent();
+        seriesRef.current.applyOptions({ lineColor: color, topColor: `${color}22` });
+      }
+    }, [data, color]);
+
+    return <div ref={containerRef} className="w-full h-full" />;
+  };
+
+  return (
+    <div className="min-h-screen w-full flex flex-col font-mono text-[19px]" style={{ backgroundColor: BG_COLOR, color: TERMINAL_COLOR }}>
+      {/* STATUS */}
+      <div className="flex justify-between items-center px-4 py-1 text-xs border-b border-[#333]">
+        <span>BLOCKBERG OS 5.0</span>
+        <div className="flex items-center gap-2">
+          <span>API:</span>
+          <span className={connectionStatus === 'ok' ? 'text-green-500' : 'text-red-500'}>● {connectionStatus.toUpperCase()}</span>
+        </div>
+      </div>
+
+      {/* HEADER */}
+      <header className="p-4 border-b-2 border-[#ff9f00] flex justify-between items-center sticky top-0 bg-black z-10">
+        <h1 className="text-2xl font-bold tracking-tighter">BLOCKBERG<span className="animate-pulse">_</span></h1>
+        <div className="flex gap-2">
+          <button onClick={() => setIsEditing(!isEditing)} className={`px-3 py-1 border text-sm font-bold ${isEditing ? 'bg-[#ff9f00] text-black' : 'border-[#ff9f00]'}`}>{isEditing ? 'OK' : 'EDIT'}</button>
+          <button onClick={fetchMarketData} className="p-2 border border-[#ff9f00]"><RefreshCw size={16} className={isLoading ? 'animate-spin' : ''} /></button>
+        </div>
+      </header>
+
+      {/* MAIN LIST */}
+      <main className="flex-1 overflow-y-auto p-2 pb-24">
+        <div className="grid grid-cols-12 gap-2 px-2 py-2 text-[10px] opacity-60 border-b border-[#333] mb-2 uppercase">
+          <div className="col-span-4">Instrument</div>
+          <div className="col-span-4 text-right">Price</div>
+          <div className="col-span-4 text-right">24h%</div>
+        </div>
+        <div className="space-y-1">
+          {watchlist.map((id) => {
+            const c = marketData[id];
+            return (
+              <div key={id} onClick={() => setSelectedCoin(id)} className="grid grid-cols-12 gap-2 p-2 border-b border-[#222] hover:bg-[#111] cursor-pointer items-center">
+                <div className="col-span-4 flex flex-col truncate">
+                  <span className="font-bold uppercase">{c?.symbol || id}</span>
+                  <span className="text-[10px] opacity-50 truncate">{c?.name}</span>
+                </div>
+                <div className="col-span-4 text-right font-mono">${c?.current_price?.toLocaleString() || '---'}</div>
+                <div className={`col-span-4 text-right font-mono ${c?.price_change_percentage_24h >= 0 ? 'text-green-500' : 'text-red-500'}`}>
+                  {isEditing ? <Trash2 size={16} className="ml-auto" onClick={(e) => { e.stopPropagation(); removeFromWatchlist(id); }} /> : (c ? c.price_change_percentage_24h.toFixed(2) + '%' : '---')}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </main>
+
+      {/* TICKER */}
+      <div className="w-full bg-[#111] border-t border-[#333] py-1 text-xs whitespace-nowrap overflow-hidden relative">
+        <div className="inline-block animate-marquee">
+          {watchlist.map(id => <span key={id} className="mx-4 uppercase">{id}: {marketData[id]?.current_price || '---'}</span>)}
+          {watchlist.map(id => <span key={`dup-${id}`} className="mx-4 uppercase">{id}: {marketData[id]?.current_price || '---'}</span>)}
+        </div>
+      </div>
+
+      <button onClick={() => setIsAddModalOpen(true)} className="fixed bottom-10 right-6 h-16 w-16 bg-[#ff9f00] text-black rounded-full flex items-center justify-center shadow-lg active:scale-95"><Plus size={32} /></button>
+
+      {/* CHART MODAL */}
+      {selectedCoin && (
+        <div className="fixed inset-0 bg-black/95 z-50 flex flex-col animate-in fade-in zoom-in duration-200">
+          <div className="p-4 border-b border-[#333] flex justify-between items-center">
+            <div className="flex items-center gap-3">
+              {marketData[selectedCoin]?.image && <img src={marketData[selectedCoin].image} className="w-8 h-8 rounded-full" />}
+              <div>
+                <h2 className="text-xl font-bold uppercase tracking-widest text-[#ff9f00]">GP {marketData[selectedCoin]?.symbol?.toUpperCase()} CRYPTO</h2>
+                <div className="text-[10px] opacity-50 uppercase">Bloomberg Terminal Engine 5.0</div>
+              </div>
+            </div>
+            <button onClick={() => setSelectedCoin(null)}><X size={32} /></button>
+          </div>
+
+          <div className="flex-1 p-4 flex flex-col gap-4">
+            <div className="flex justify-between items-end border-b border-[#222] pb-4">
+              <div>
+                <div className="text-[10px] opacity-50 mb-1 uppercase">Price USD</div>
+                <div className="flex items-baseline gap-4">
+                  <span className="text-4xl md:text-6xl font-bold text-white tracking-tighter">${marketData[selectedCoin]?.current_price?.toLocaleString()}</span>
+                  {visiblePerf !== null && <span className={`text-2xl font-bold ${visiblePerf >= 0 ? 'text-green-500' : 'text-red-500'}`}>{visiblePerf > 0 ? '+' : ''}{visiblePerf.toFixed(2)}%</span>}
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-1 justify-end max-w-[200px]">
+                {CHART_RESOLUTIONS.map(r => (
+                  <button key={r.label} onClick={() => setSelectedResolution(r)} className={`px-2 py-1 text-[12px] font-bold border transition-all ${selectedResolution.label === r.label ? 'bg-[#ff9f00] text-black border-[#ff9f00]' : 'border-[#333] opacity-60'}`}>{r.label}</button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex-1 relative bg-black border border-[#222]">
+              {isChartLoading && <div className="absolute inset-0 z-10 flex items-center justify-center bg-black/50 animate-pulse uppercase text-xs tracking-widest">Loading Market Data...</div>}
+              {isDemoMode && <div className="absolute top-2 left-2 z-10 bg-red-900/80 text-white text-[10px] px-2 py-1 border border-red-500 flex items-center gap-1"><AlertCircle size={10}/> DEMO MODE: API RATE LIMIT REACHED</div>}
+              <TradingViewChart data={chartData} color={visiblePerf >= 0 ? '#22c55e' : '#ef4444'} isLoaded={tvScriptLoaded} onVisiblePerfChange={setVisiblePerf} />
+            </div>
+
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-4 text-[12px] opacity-70 uppercase border-t border-[#222] pt-4">
+              <div><span className="block opacity-40">Mkt Cap</span> {formatCompactNumber(marketData[selectedCoin]?.market_cap)}</div>
+              <div><span className="block opacity-40">24h Vol</span> {formatCompactNumber(marketData[selectedCoin]?.total_volume)}</div>
+              <div><span className="block opacity-40">Res.</span> {selectedResolution.desc || selectedResolution.label}</div>
+              <div className="text-right text-[10px] opacity-40 self-end italic">Source: Blockberg Analytics</div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* SEARCH MODAL */}
+      {isAddModalOpen && (
+        <div className="fixed inset-0 bg-black/95 z-[60] flex flex-col p-4 animate-in slide-in-from-bottom duration-300">
+          <div className="flex justify-between items-center mb-6">
+            <h2 className="text-xl font-bold uppercase">Load Security</h2>
+            <button onClick={() => setIsAddModalOpen(false)}><X size={32} /></button>
+          </div>
+          <div className="relative mb-4">
+            <input autoFocus type="text" placeholder="TICKER (BTC, ETH, PEPE...)" value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} className="w-full bg-[#111] border border-[#ff9f00] p-4 text-xl outline-none uppercase" />
+            <Search className="absolute right-4 top-4 opacity-50" />
+          </div>
+          <div className="flex-1 overflow-y-auto border border-[#222]">
+            {searchResults.map(s => (
+              <div key={s.id} onClick={() => addToWatchlist(s.id)} className="p-4 border-b border-[#222] hover:bg-[#ff9f00] hover:text-black flex justify-between cursor-pointer group">
+                <span className="font-bold uppercase">{s.symbol}</span>
+                <span className="opacity-50 group-hover:opacity-100 italic">{s.name}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <style>{`
+        @keyframes marquee { 0% { transform: translateX(0); } 100% { transform: translateX(-50%); } }
+        .animate-marquee { display: inline-block; animation: marquee 20s linear infinite; }
+        ::-webkit-scrollbar { width: 6px; }
+        ::-webkit-scrollbar-track { background: #000; }
+        ::-webkit-scrollbar-thumb { background: #333; }
+        .glitch-effect:hover { text-shadow: 2px 0 #ff0000, -2px 0 #00ff00; }
+      `}</style>
+    </div>
+  );
+}
+
+function formatCompactNumber(n) {
+  if (!n) return '---';
+  return new Intl.NumberFormat('en-US', { notation: "compact", maximumFractionDigits: 1 }).format(n);
+}
